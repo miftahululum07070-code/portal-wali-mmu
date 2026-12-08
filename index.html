@@ -41,7 +41,8 @@
     max-width: 100%;
     margin: 0;
     padding: 0;
-    overflow-x: clip;
+    overflow-x: hidden;
+    overscroll-behavior-x: none;
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
   }
@@ -1141,11 +1142,24 @@ async function server(fn, ...args) {
     throw new Error('Fungsi tidak didukung: ' + fn);
   }
 
-  const res = await fetch(APPS_SCRIPT_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify(payload)
-  });
+  const controller = new AbortController();
+  const requestTimeout = setTimeout(() => controller.abort(), 20000);
+  let res;
+  try {
+    res = await fetch(APPS_SCRIPT_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8', 'Cache-Control': 'no-cache' },
+      cache: 'no-store',
+      signal: controller.signal,
+      body: JSON.stringify(payload)
+    });
+  } catch (networkError) {
+    if (networkError && networkError.name === 'AbortError') throw new Error('Koneksi terlalu lama. Periksa internet lalu coba lagi.');
+    throw new Error('Tidak dapat terhubung ke server. Periksa koneksi internet lalu coba lagi.');
+  } finally {
+    clearTimeout(requestTimeout);
+  }
+  if (!res.ok) throw new Error('Server sedang tidak dapat diakses (' + res.status + '). Coba lagi sebentar.');
   const json = await res.json();
   if (!json.ok) {
     throw new Error(json.message || 'Terjadi kesalahan pada server.');
@@ -1271,8 +1285,9 @@ async function loadWali(options = {}) {
   const silentRefresh = !!options.silent;
   const firstLoad = !waliHasLoadedData && !silentRefresh;
   if (firstLoad) {
-    $('loginView').style.display = 'flex';
-    $('appView').style.display = 'none';
+    // Sesi tersimpan sedang diperiksa: tampilkan kerangka aplikasi, bukan halaman login.
+    $('loginView').style.display = 'none';
+    $('appView').style.display = 'block';
     $('appView').classList.add('is-loading');
   }
   try {
@@ -1397,19 +1412,25 @@ async function loadWali(options = {}) {
     startWaliAutoRefresh();
   } catch (err) {
     console.warn('Sinkronisasi Portal Wali Murid gagal:', err);
+    const errorMessage = (err && err.message ? err.message : String(err));
     if (!waliToken) {
       $('loginView').style.display = 'flex';
       $('appView').style.display = 'none';
-      $('loginMsg').textContent = 'Gagal memuat portal: ' + (err && err.message ? err.message : String(err));
+      $('loginMsg').textContent = 'Gagal memuat portal: ' + errorMessage;
     } else {
+      // Jangan menghapus sesi atau memunculkan login hanya karena internet/server sementara gagal.
+      $('loginView').style.display = 'none';
+      $('appView').style.display = 'block';
       $('appView').classList.remove('is-loading');
       if (!waliHasLoadedData) {
-        $('loginView').style.display = 'flex';
-        $('appView').style.display = 'none';
-        $('loginMsg').textContent = 'Sesi belum dapat dipulihkan. Silakan masuk kembali.';
-      } else {
-        $('loginView').style.display = 'none';
-        $('appView').style.display = 'block';
+        $('homeInfo').innerHTML = '<div class="empty-state" role="status">' +
+          'Data belum dapat diperbarui. Periksa koneksi internet lalu tarik layar ke bawah untuk mencoba lagi.' +
+          '</div>';
+      }
+      // Token tetap tersimpan. Login hanya muncul setelah pengguna memilih Keluar,
+      // atau bila server menolak sesi secara eksplisit dan pengguna memilih untuk masuk kembali.
+      if (/sesi.*(habis|tidak valid|berakhir)|token.*(tidak valid|invalid|expired)|unauthori[sz]ed/i.test(errorMessage)) {
+        $('homeInfo').innerHTML = '<div class="empty-state" role="status">Sesi tidak dapat diverifikasi oleh server. Data belum diperbarui. Periksa koneksi dan coba lagi; gunakan Keluar hanya jika ingin berganti akun.</div>';
       }
     }
   } finally {
@@ -1591,10 +1612,15 @@ if ('serviceWorker' in navigator) {
   });
 }
 
-$('loginView').style.display = 'flex';
-$('appView').style.display = 'none';
+// Pulihkan sesi sebelum menentukan tampilan awal agar halaman login tidak berkedip.
 if (waliToken) {
+  $('loginView').style.display = 'none';
+  $('appView').style.display = 'block';
+  $('appView').classList.add('is-loading');
   loadWali({ forceRefresh: true });
+} else {
+  $('loginView').style.display = 'flex';
+  $('appView').style.display = 'none';
 }
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && waliToken &&
